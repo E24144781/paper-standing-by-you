@@ -50,6 +50,17 @@
   .note{font-size:13px;color:#854F0B;background:#FAEEDA;padding:8px 12px;border-radius:8px;margin-top:10px}
   #demo{background:#fff;border:1px dashed #b9aebd;border-radius:12px;padding:12px 14px;margin-top:16px}
   #demo .row{margin:6px 0}
+
+  .prediction{margin-top:18px;padding-top:14px;border-top:1px solid #e6e1e8}
+  .prediction h3{font-size:16px;margin:0 0 12px}
+  .pred-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .pred-item{background:#f6f4f7;padding:12px;border-radius:10px}
+  .pred-label{font-size:12px;color:var(--muted)}
+  .pred-value{font-size:18px;font-weight:600;margin-top:5px;overflow-wrap:anywhere}
+  .pred-update{font-size:12px;color:var(--muted);margin-top:10px}
+  .pred-warning{color:var(--empty);font-weight:600}
+  .forecast-chart{width:100%;margin-top:15px}
+
 </style>
 </head>
 <body>
@@ -97,6 +108,10 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
 let data = {}, offset = 0, prev = null, loaded = false, audioCtx = null;
+
+let predictions = {};
+let predictionError = false;
+const PREDICTION_OFFLINE_MS = 60000;
 
 const now = () => Date.now() + offset;
 function statusOf(t){
@@ -162,6 +177,75 @@ $('enable').onclick = async () => {
 };
 if (window.top !== window.self) $('embedNote').hidden = false;
 
+
+// ---------- 預測曲線 ----------
+function forecastChart(forecast){
+  if (!forecast) return '';
+  const rows = Object.values(forecast);
+  if (!rows.length) return '';
+  if (rows.some(r => r.remaining_low == null || r.remaining_high == null ||
+    !Number.isFinite(Number(r.remaining_low)) || !Number.isFinite(Number(r.remaining_high)))) return '';
+
+  const left = 32, right = 305, top = 10, bottom = 140;
+  const x = i => left + i * (right-left) / Math.max(1, rows.length-1);
+  const y = v => bottom - Math.max(0, Math.min(100, v)) / 100 * (bottom-top);
+  const low = rows.map((r,i) => x(i) + ',' + y(Number(r.remaining_low))).join(' ');
+  const high = rows.map((r,i) => x(i) + ',' + y(Number(r.remaining_high))).join(' ');
+
+  return '<svg class="forecast-chart" viewBox="0 0 320 170">' +
+    [0,20,40,60,80,100].map(v =>
+      '<line x1="'+left+'" y1="'+y(v)+'" x2="'+right+'" y2="'+y(v)+'" stroke="#e6e1e8"/>' +
+      '<text x="25" y="'+(y(v)+4)+'" text-anchor="end" font-size="10" fill="#6b5f70">'+v+'%</text>'
+    ).join('') +
+    '<line x1="'+left+'" y1="'+y(20)+'" x2="'+right+'" y2="'+y(20)+'" stroke="#E24B4A" stroke-dasharray="5 4"/>' +
+    '<polyline points="'+low+'" fill="none" stroke="#1D9E75" stroke-width="2.5"/>' +
+    '<polyline points="'+high+'" fill="none" stroke="#4A83C4" stroke-width="2"/>' +
+    '<text x="'+left+'" y="158" font-size="10" fill="#6b5f70">'+esc(String(rows[0].date).slice(5))+'</text>' +
+    '<text x="'+right+'" y="158" text-anchor="end" font-size="10" fill="#6b5f70">'+esc(String(rows[rows.length-1].date).slice(5))+'</text>' +
+    '</svg>' +
+    '<div class="pred-update">綠線：較早消耗情境｜藍線：較晚消耗情境｜紅線：補充門檻</div>';
+}
+
+// ---------- 預測資訊 ----------
+function renderPrediction(id){
+  const p = predictions[id];
+
+  if (predictionError)
+    return '<div class="prediction"><h3>智慧消耗預測</h3><div class="pred-warning">無法讀取預測資料</div></div>';
+
+  if (!p)
+    return '<div class="prediction"><h3>智慧消耗預測</h3><div class="pred-update">等待 Python 上傳預測結果…</div></div>';
+
+  if (p.status !== 'online' || statusOf(data[id]) === 'offline')
+    return '<div class="prediction"><h3>智慧消耗預測</h3><div class="pred-warning">目前無有效即時資料</div></div>';
+
+  if (!p.server_updated_at || now() - p.server_updated_at > PREDICTION_OFFLINE_MS)
+    return '<div class="prediction"><h3>智慧消耗預測</h3><div class="pred-warning">預測資料已過期</div></div>';
+
+  const consumption = p.daily_consumption != null && Number.isFinite(Number(p.daily_consumption))
+    ? Number(p.daily_consumption).toFixed(2)+'%' : '--';
+  const earliest = p.earliest_refill_date, latest = p.latest_refill_date;
+  let refillDate;
+
+  if (p.refill_required) refillDate = '現在需要補充';
+  else if (!earliest) refillDate = '14 天內未達門檻';
+  else if (!latest) refillDate = earliest + ' 起';
+  else if (earliest === latest) refillDate = earliest;
+  else refillDate = earliest + ' ～ ' + latest;
+
+  return '<div class="prediction">' +
+    '<h3>智慧消耗預測</h3>' +
+    '<div class="pred-grid">' +
+      '<div class="pred-item"><div class="pred-label">每日預測消耗量</div><div class="pred-value">'+consumption+'</div></div>' +
+      '<div class="pred-item"><div class="pred-label">有效實測天數</div><div class="pred-value">'+esc(p.training_days || 0)+' 天</div></div>' +
+      '<div class="pred-item"><div class="pred-label">使用模型</div><div class="pred-value">'+esc(p.model || '--')+'</div></div>' +
+      '<div class="pred-item"><div class="pred-label">預計補充日期</div><div class="pred-value '+(p.refill_required?'pred-warning':'')+'">'+esc(refillDate)+'</div></div>' +
+    '</div>' +
+    forecastChart(p.forecast) +
+    '<div class="pred-update">預測更新：'+ago(now()-p.server_updated_at)+'</div>' +
+    '</div>';
+}
+
 // ---------- 畫面 ----------
 function render(){
   const st = allStatus();
@@ -200,11 +284,14 @@ function render(){
     const t = data[id], s = st[id];
     const pct = Math.max(0, Math.min(100, Number(t.percent) || 0));
     const dist = (t.distance != null && t.distance >= 0) ? Number(t.distance).toFixed(1) + ' cm' : '無回波';
+    const weight = (t.weight_g != null && t.weight_g >= 0) ? Number(t.weight_g).toFixed(1) + ' g' : '-- g';
     return '<div class="card ' + s + '">' +
       '<div class="head"><span class="name">' + esc(t.name || id) + '</span><span class="badge">' + LABEL[s] + '</span></div>' +
       '<div class="pct">' + (s === 'offline' ? '--' : pct) + '<span>%</span></div>' +
       '<div class="bar"><i style="width:' + (s === 'offline' ? 0 : pct) + '%"></i></div>' +
       '<div class="meta"><span>距離 ' + dist + '</span><span>' + (t.ts > 1 ? '更新 ' + ago(now() - t.ts) : '無資料') + '</span></div>' +
+      '<div class="meta"><span>重量 ' + weight + '</span><span>' + (t.weight_ts > 1 ? '更新 ' + ago(now() - t.weight_ts) : '無資料') + '</span></div>' +
+      renderPrediction(id) +
       '</div>';
   }).join('') : '<div class="empty-msg">等待 ESP32 上傳資料…</div>';
 }
@@ -247,6 +334,16 @@ if (DEMO) {
   db.ref('toilets').on('value', snap => {
     data = snap.val() || {};
     if (!loaded) { loaded = true; prev = allStatus(); }
+    render();
+  });
+  db.ref('predictions').on('value', snap => {
+    predictions = snap.val() || {};
+    predictionError = false;
+    render();
+  }, error => {
+    predictionError = true;
+    predictions = {};
+    console.error('Prediction read failed:', error.message);
     render();
   });
 }
